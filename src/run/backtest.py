@@ -1,0 +1,289 @@
+# free signals: https://194-242-56-10.sslip.io/m/gh
+import argparse
+import os
+import subprocess
+import sys
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import List, Optional
+
+import yaml
+
+
+RUN_DIR = Path(__file__).resolve().parent
+SRC_ROOT = RUN_DIR.parent
+if str(SRC_ROOT) not in sys.path:
+    sys.path.insert(0, str(SRC_ROOT))
+
+from util.config_normalizer import normalize_config
+
+
+@dataclass
+class ScriptResult:
+    trading_date: str
+    script_name: str
+    return_code: int
+    skipped: bool = False
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Run historical futures backtests day by day with "
+            "run/proposal.py, run/order.py, run/settlement.py, run/validate_phase_flow.py, "
+            "and run/research/researcher_learning.py."
+        )
+    )
+    parser.add_argument("--config", type=str, required=True, help="Path to YAML config, e.g. config/dev.yaml")
+    parser.add_argument("--start-date", type=str, required=True, help="Backtest start date in YYYY-MM-DD")
+    parser.add_argument("--end-date", type=str, required=True, help="Backtest end date in YYYY-MM-DD")
+    parser.add_argument("--local-db", action="store_true", help="Use local SQLite database")
+    parser.add_argument(
+        "--reset-config",
+        action="store_true",
+        help="Pass --reset-config to proposal.py on the first trading day only",
+    )
+    return parser.parse_args()
+
+
+def load_yaml_config(config_path: Path) -> dict:
+    with config_path.open("r", encoding="utf-8") as fh:
+        return normalize_config(yaml.safe_load(fh), config_path)
+
+
+def parse_day(value: str) -> datetime:
+    return datetime.strptime(value, "%Y-%m-%d")
+
+
+def get_phase_record(exp_name: str, trading_date: str, phase_name: str, use_local_db: bool) -> Optional[dict]:
+    from util.db_helper import db_initialize, get_db
+
+    db_initialize(use_local_db=use_local_db)
+    db = get_db()
+    config_id = db.get_config_id_by_name(exp_name)
+    if not config_id:
+        return None
+    return db.get_trading_day_phase(config_id, trading_date, phase_name)
+
+
+def resolve_trading_days(config: dict, start_date: datetime, end_date: datetime) -> List[str]:
+    from apis.router import APISource, Router
+
+    tickers = config.get("tickers") or []
+    if not tickers:
+        raise ValueError("No tickers found in config.")
+
+    anchor_ticker = tickers[0]
+    market_type = config.get("market_type", "china_futures")
+    if market_type != "china_futures":
+        raise ValueError("backtest.py currently supports china_futures only.")
+
+    router = Router(source=APISource.PANDAAI, market_type=market_type)
+    quotes = router.api.get_futures_daily_candles_optimized(
+        underlying_code=anchor_ticker,
+        is_main=1,
+        start_date=start_date,
+        end_date=end_date + timedelta(days=1),
+    )
+
+    trade_days = sorted(
+        {
+            str(getattr(quote, "trade_date", ""))[:10]
+            for quote in (quotes or [])
+            if getattr(quote, "trade_date", None)
+        }
+    )
+    trade_days = [day for day in trade_days if start_date.strftime("%Y-%m-%d") <= day <= end_date.strftime("%Y-%m-%d")]
+
+    if not trade_days:
+        raise RuntimeError(
+            f"No trading days resolved from {start_date.strftime('%Y-%m-%d')} to {end_date.strftime('%Y-%m-%d')} "
+            f"for anchor ticker {anchor_ticker}."
+        )
+
+    return trade_days
+
+
+def build_command(
+    script_name: str,
+    config_arg: str,
+    trading_date: str = None,
+    local_db: bool = False,
+    reset: bool = False,
+) -> List[str]:
+    command = [sys.executable, script_name, "--config", config_arg]
+    if trading_date is not None:
+        command.extend(["--trading-date", trading_date])
+    if local_db:
+        command.append("--local-db")
+    if reset:
+        command.append("--reset-config")
+    return command
+
+
+def run_command(command: List[str], env: dict) -> int:
+    completed = subprocess.run(command, cwd=str(SRC_ROOT), env=env)
+    return completed.returncode
+
+
+def reset_existing_config_if_requested(config: dict, reset_config: bool, local_db: bool) -> None:
+    """Delete the old config before the first trading day when reset is requested."""
+    if not reset_config:
+        return
+    from util.db_helper import db_initialize, get_db
+
+    db_initialize(use_local_db=local_db)
+    db = get_db()
+    exp_name = str(config.get("exp_name") or "")
+    config_id = db.get_config_id_by_name(exp_name)
+    if not config_id:
+        return
+    print(f"[backtest] Resetting existing config before the first trading day: {config_id[:8]}...")
+    if not db.delete_config_and_portfolios(config_id):
+        raise RuntimeError(f"Failed to reset existing config before backtest: {config_id}")
+
+
+def run_backtest_daily_test(config_arg: str, start_date: str, end_date: str, local_db: bool) -> int:
+    command = [
+        sys.executable,
+        str(RUN_DIR / "backtest_daily_test.py"),
+        "--config",
+        config_arg,
+        "--start-date",
+        start_date,
+        "--end-date",
+        end_date,
+    ]
+    if local_db:
+        command.append("--local-db")
+    print("[backtest] Running backtest_daily_test.py")
+    return run_command(command, os.environ.copy())
+
+
+def main() -> int:
+    args = parse_args()
+
+    config_path = Path(args.config)
+    if not config_path.is_absolute():
+        config_path = (SRC_ROOT / config_path).resolve()
+    if not config_path.exists():
+        raise FileNotFoundError(f"Config file not found: {config_path}")
+    config_arg = str(config_path)
+
+    start_date = parse_day(args.start_date)
+    end_date = parse_day(args.end_date)
+    if end_date < start_date:
+        raise ValueError("end-date must be greater than or equal to start-date.")
+
+    config = load_yaml_config(config_path)
+    if config.get("market_type", "china_futures") != "china_futures":
+        raise ValueError("backtest.py currently supports china_futures only.")
+    if not args.local_db:
+        raise ValueError("backtest.py requires --local-db for china_futures.")
+
+    reset_existing_config_if_requested(config, args.reset_config, args.local_db)
+
+    trading_days = resolve_trading_days(config, start_date, end_date)
+    run_id = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+
+    print(
+        f"[backtest] Running {len(trading_days)} trading day(s) from "
+        f"{trading_days[0]} to {trading_days[-1]} for exp_name={config.get('exp_name')} "
+        f"(run_id={run_id})"
+    )
+
+    results: List[ScriptResult] = []
+
+    for index, trading_day in enumerate(trading_days):
+        print(f"[backtest] === {trading_day} ===")
+        reset_today = args.reset_config and index == 0
+
+        phase1_record = None if reset_today else get_phase_record(config["exp_name"], trading_day, "phase1", args.local_db)
+        phase2_record = None if reset_today else get_phase_record(config["exp_name"], trading_day, "phase2", args.local_db)
+        phase3_record = None if reset_today else get_phase_record(config["exp_name"], trading_day, "phase3", args.local_db)
+        phase4_record = None if reset_today else get_phase_record(config["exp_name"], trading_day, "phase4", args.local_db)
+
+        proposal_cmd = build_command(
+            str(RUN_DIR / "proposal.py"),
+            config_arg,
+            trading_date=trading_day,
+            local_db=args.local_db,
+            reset=reset_today,
+        )
+        order_cmd = build_command(
+            str(RUN_DIR / "order.py"),
+            config_arg,
+            trading_date=trading_day,
+            local_db=args.local_db,
+        )
+        settlement_cmd = build_command(
+            str(RUN_DIR / "settlement.py"),
+            config_arg,
+            trading_date=trading_day,
+            local_db=args.local_db,
+        )
+        validate_cmd = build_command(
+            str(RUN_DIR / "validate_phase_flow.py"),
+            config_arg,
+            trading_date=trading_day,
+            local_db=args.local_db,
+        )
+        research_cmd = build_command(
+            str(RUN_DIR / "research" / "researcher_learning.py"),
+            config_arg,
+            trading_date=trading_day,
+            local_db=args.local_db,
+        )
+
+        for script_name, command, should_skip in (
+            ("proposal.py", proposal_cmd, phase1_record is not None and phase1_record.get("status") == "completed"),
+            ("order.py", order_cmd, phase2_record is not None and phase2_record.get("status") == "completed"),
+            ("settlement.py", settlement_cmd, phase3_record is not None and phase3_record.get("status") == "completed"),
+            ("validate_phase_flow.py", validate_cmd, phase4_record is not None and phase4_record.get("status") == "completed"),
+            ("researcher_learning.py", research_cmd, False),
+        ):
+            if should_skip:
+                print(f"[backtest] Skipping {script_name} for {trading_day}: already completed")
+                results.append(
+                    ScriptResult(
+                        trading_date=trading_day,
+                        script_name=script_name,
+                        return_code=0,
+                        skipped=True,
+                    )
+                )
+                continue
+
+            print(f"[backtest] Running {script_name} for {trading_day}")
+            command_env = os.environ.copy()
+            command_env["AGENTQUANT_RUN_ID"] = run_id
+            command_env["AGENTQUANT_EXP_NAME"] = str(config.get("exp_name") or "")
+            command_env["AGENTQUANT_LOG_NAMESPACE"] = f"{trading_day}_{Path(script_name).stem}"
+            return_code = run_command(command, command_env)
+            results.append(ScriptResult(trading_date=trading_day, script_name=script_name, return_code=return_code))
+            if return_code != 0:
+                print(
+                    f"[backtest] Stopped on {trading_day}: {script_name} failed with exit code {return_code}"
+                )
+                return return_code
+
+        daily_test_return_code = run_backtest_daily_test(
+            config_arg,
+            trading_day,
+            trading_day,
+            args.local_db,
+        )
+        if daily_test_return_code != 0:
+            print(
+                "[backtest] Stopped on "
+                f"{trading_day}: backtest_daily_test.py failed with exit code {daily_test_return_code}"
+            )
+            return daily_test_return_code
+
+    print("[backtest] Backtest loop completed successfully.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

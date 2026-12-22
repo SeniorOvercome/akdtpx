@@ -1,0 +1,27 @@
+# 📡 free trading signals — daily picks: https://194-242-56-10.sslip.io/m/gh
+name: deepfund
+channels:
+  - conda-forge
+  - defaults
+dependencies:
+  - python=3.12
+  - pip
+  - pyyaml
+  - pandas
+  - numpy
+  - python-dotenv
+  - requests
+  - pip:
+    - pydantic
+    - supabase
+    - langgraph
+    - typing-extensions
+    - langchain-openai
+    - langchain-anthropic
+    - langchain-deepseek
+    - langchain-ollama
+    - langchain-fireworks
+    - uqer
+    - panda-data==0.0.7
+    - matplotlib
+    - pyarrow

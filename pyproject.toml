@@ -1,0 +1,25 @@
+[project]
+name = "agent-future-trading"
+version = "0.1.0"
+description = "LangGraph-orchestrated multi-agent futures research and backtesting workflow"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+  "pyyaml",
+  "pandas",
+  "numpy",
+  "python-dotenv",
+  "requests",
+  "pydantic",
+  "supabase",
+  "langgraph",
+  "typing-extensions",
+  "langchain-openai",
+  "langchain-anthropic",
+  "langchain-deepseek",
+  "langchain-ollama",
+  "langchain-fireworks",
+  "uqer",
+  "panda-data==0.0.7",
+  "matplotlib",
+]
